@@ -1,0 +1,9 @@
+{
+  "url": "PASTE_YOUR_BOOKMYSHOW_LINK_HERE",
+  "row": "J",
+  "minimumSeat": 10,
+  "maximumSeat": 22,
+  "seatCount": 2,
+  "checkIntervalSeconds": 60,
+  "runForHours": 5
+}

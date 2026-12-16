@@ -1,0 +1,299 @@
+import { chromium } from 'playwright-core';
+import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { createInterface } from 'node:readline/promises';
+import { stdin as input, stdout as output } from 'node:process';
+import path from 'node:path';
+
+const ROOT = process.cwd();
+const CONFIG_PATH = path.join(ROOT, 'config.json');
+const PROFILE_PATH = path.join(ROOT, '.bms-profile');
+const DIAGNOSTICS_PATH = path.join(ROOT, 'diagnostics');
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const timestamp = () => new Date().toISOString().replaceAll(':', '-').replaceAll('.', '-');
+const log = (message) => console.log(`[${new Date().toLocaleTimeString()}] ${message}`);
+
+async function loadConfig() {
+  let raw;
+  try {
+    raw = await readFile(CONFIG_PATH, 'utf8');
+  } catch {
+    throw new Error('Missing config.json. Copy config.example.json to config.json and add your BookMyShow link.');
+  }
+
+  const config = JSON.parse(raw);
+  if (!/^https?:\/\//.test(config.url ?? '')) throw new Error('config.json needs a valid http(s) URL.');
+  if (!/^[A-Za-z]+$/.test(config.row ?? '')) throw new Error('config.row must be a row label such as "J".');
+
+  return {
+    url: config.url,
+    row: config.row.toUpperCase(),
+    minimumSeat: Number(config.minimumSeat ?? 10),
+    maximumSeat: Number(config.maximumSeat ?? 22),
+    seatCount: Number(config.seatCount ?? 2),
+    checkIntervalSeconds: Number(config.checkIntervalSeconds ?? 60),
+    runForHours: Number(config.runForHours ?? 5),
+  };
+}
+
+async function findBrowser() {
+  const candidates = [
+    process.env.BMS_BROWSER_PATH,
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    try {
+      await access(candidate);
+      return candidate;
+    } catch {}
+  }
+  throw new Error('Chrome or Edge was not found. Set BMS_BROWSER_PATH to the browser executable.');
+}
+
+async function saveDiagnostics(page, reason) {
+  await mkdir(DIAGNOSTICS_PATH, { recursive: true });
+  const prefix = path.join(DIAGNOSTICS_PATH, `${timestamp()}-${reason}`);
+  await page.screenshot({ path: `${prefix}.png`, fullPage: true }).catch(() => {});
+  await writeFile(`${prefix}.html`, await page.content(), 'utf8').catch(() => {});
+  log(`Saved diagnostics: ${prefix}.png`);
+}
+
+async function prepareSeatMap(page, config) {
+  const quantity = page.locator(`#quantity-${config.seatCount}`);
+  const selectSeats = page.getByRole('button', { name: /^Select Seats$/i });
+  if (await selectSeats.isVisible().catch(() => false)) {
+    if (await quantity.isVisible().catch(() => false)) await quantity.click();
+    await selectSeats.click();
+    await page.waitForTimeout(1200);
+    log(`Selected ticket count: ${config.seatCount}.`);
+  }
+
+  // BookMyShow draws its normal map on a canvas. Accessibility mode exposes
+  // the same seats as semantic buttons, which makes row/status checks reliable.
+  const accessibility = page.getByRole('button', { name: /accessibility seat selection/i });
+  if (await accessibility.isVisible().catch(() => false)) {
+    await accessibility.click();
+    await page.waitForTimeout(1200);
+    log('Enabled accessible seat selection.');
+  }
+
+  const quantitySelect = page.locator('#quantity-select');
+  const categorySelect = page.locator('#category-select');
+  const rowSelect = page.locator('#row-select');
+  if (await quantitySelect.isVisible().catch(() => false)) {
+    await quantitySelect.selectOption(String(config.seatCount));
+
+    const rowOption = await rowSelect.locator('option').evaluateAll((options, row) => {
+      const suffix = `-${row}`.toUpperCase();
+      const option = options.find((item) => item.value.toUpperCase().endsWith(suffix));
+      return option ? { value: option.value, label: option.textContent.trim() } : null;
+    }, config.row);
+    if (!rowOption) throw new Error(`Row ${config.row} is not listed in accessibility mode.`);
+
+    const categoryName = rowOption.label.replace(new RegExp(`\\s+Row\\s+${config.row}$`, 'i'), '');
+    const categoryValue = await categorySelect.locator('option').evaluateAll((options, name) => {
+      const option = options.find((item) => item.textContent.trim().toUpperCase().startsWith(name.toUpperCase()));
+      return option?.value ?? null;
+    }, categoryName);
+    if (!categoryValue) throw new Error(`Seat category for Row ${config.row} was not found.`);
+
+    await categorySelect.selectOption(categoryValue);
+    await rowSelect.selectOption(rowOption.value);
+    await page.waitForTimeout(1000);
+    log(`Accessibility filters set to ${config.seatCount} ticket(s), ${categoryName}, Row ${config.row}.`);
+  }
+}
+
+async function discoverSeats(page, config) {
+  return page.evaluate(({ row, minimumSeat, maximumSeat }) => {
+    const visible = (element) => {
+      const rect = element.getBoundingClientRect();
+      const style = getComputedStyle(element);
+      return rect.width > 0 && rect.height > 0 && style.visibility !== 'hidden' && style.display !== 'none';
+    };
+    const unavailable = (element) => {
+      const signature = [
+        element.className,
+        element.getAttribute('aria-disabled'),
+        element.getAttribute('data-status'),
+        element.getAttribute('title'),
+      ].join(' ').toLowerCase();
+      return element.matches(':disabled, [disabled]') || /booked|sold|unavailable|blocked|disabled|occupied/.test(signature);
+    };
+    const seatNumber = (element) => {
+      const values = [
+        element.getAttribute('data-seat-number'), element.getAttribute('data-seat-no'),
+        element.getAttribute('data-seat'), element.getAttribute('aria-label'),
+        element.getAttribute('title'), element.textContent,
+      ].filter(Boolean).map((value) => value.trim());
+
+      for (const value of values) {
+        const accessibleSeat = value.match(new RegExp(`seat\\s*0*(\\d{1,3})\\s+in\\s+row\\s+${row}`, 'i'));
+        if (accessibleSeat) return Number(accessibleSeat[1]);
+        const rowAndNumber = value.match(new RegExp(`(?:row\\s*)?${row}[^0-9]{0,12}(\\d{1,3})`, 'i'));
+        if (rowAndNumber) return Number(rowAndNumber[1]);
+        if (/^\d{1,3}$/.test(value)) return Number(value);
+      }
+      return null;
+    };
+
+    const selectors = [
+      '[data-seat-number]', '[data-seat-no]', '[data-seat]',
+      '[aria-label*="seat" i]', '[title*="seat" i]',
+      'a[class*="seat" i]', 'button[class*="seat" i]', 'li[class*="seat" i]'
+    ];
+    const elements = [...new Set(selectors.flatMap((selector) => [...document.querySelectorAll(selector)]))];
+    const found = [];
+
+    for (const element of elements) {
+      const number = seatNumber(element);
+      if (number === null || number < minimumSeat || number > maximumSeat || !visible(element)) continue;
+
+      const context = `${element.getAttribute('aria-label') ?? ''} ${element.getAttribute('title') ?? ''} ${element.closest('[data-row], tr, [class*="row" i]')?.textContent ?? ''}`;
+      const explicitRow = context.match(/\brow\s+([A-Z]{1,3})\b/i)?.[1]?.toUpperCase()
+        ?? context.match(/\b([A-Z]{1,3})\s*\d/i)?.[1]?.toUpperCase();
+      if (explicitRow && explicitRow !== row) continue;
+      if (unavailable(element)) continue;
+
+      if (!element.dataset.bmsWatcherId) element.dataset.bmsWatcherId = crypto.randomUUID();
+      found.push({ number, id: element.dataset.bmsWatcherId });
+    }
+    return found;
+  }, config);
+}
+
+function chooseConsecutive(seats, count) {
+  const unique = [...new Map(seats.map((seat) => [seat.number, seat])).values()]
+    .sort((a, b) => a.number - b.number);
+  for (let index = 0; index <= unique.length - count; index += 1) {
+    const group = unique.slice(index, index + count);
+    if (group.every((seat, offset) => seat.number === group[0].number + offset)) return group;
+  }
+  return null;
+}
+
+async function advanceToCheckout(page) {
+  const acceptTermsIfShown = async () => {
+    const termsText = page.getByText(/^Terms\s*&\s*Conditions$/i, { exact: true });
+    const shown = await termsText.waitFor({ state: 'visible', timeout: 15_000 }).then(() => true).catch(() => false);
+    if (!shown) return false;
+
+    const modal = page.locator('#bottomSheet-model-close').filter({ has: termsText });
+    const accept = modal.getByRole('button', { name: /^Accept$/i });
+    await accept.click({ timeout: 5000 });
+    await modal.waitFor({ state: 'hidden', timeout: 10_000 });
+    log('Accepted the cinema Terms & Conditions.');
+    return true;
+  };
+
+  const accessibilityPay = page
+    .getByRole('group', { name: /proceed to pay for selected seats/i })
+    .getByRole('button', { name: /pay/i });
+  if (await accessibilityPay.isVisible().catch(() => false) && await accessibilityPay.isEnabled().catch(() => false)) {
+    await accessibilityPay.click({ timeout: 5000 });
+    const accepted = await acceptTermsIfShown();
+    if (!accepted) throw new Error('Pay was clicked, but the expected Terms & Conditions dialog did not appear.');
+    await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
+    return true;
+  }
+
+  const labels = /pay|proceed|continue|book|checkout/i;
+  const candidates = page.getByRole('button', { name: labels }).or(page.getByRole('link', { name: labels }));
+  const count = await candidates.count();
+  for (let i = 0; i < count; i += 1) {
+    const candidate = candidates.nth(i);
+    if (await candidate.isVisible().catch(() => false) && await candidate.isEnabled().catch(() => false)) {
+      const clicked = await candidate.click({ timeout: 5000 }).then(() => true).catch(() => false);
+      if (!clicked) continue;
+      const accepted = await acceptTermsIfShown();
+      if (!accepted) throw new Error('Pay was clicked, but the expected Terms & Conditions dialog did not appear.');
+      await page.waitForLoadState('domcontentloaded', { timeout: 15_000 }).catch(() => {});
+      return true;
+    }
+  }
+  return false;
+}
+
+function chime() {
+  const interval = setInterval(() => {
+    process.stdout.write('\x07');
+    if (process.platform === 'win32') {
+      import('node:child_process').then(({ execFile }) => {
+        execFile('powershell.exe', ['-NoProfile', '-Command', '[console]::beep(1200,700)'], { windowsHide: true }, () => {});
+      });
+    }
+  }, 1800);
+  return () => clearInterval(interval);
+}
+
+async function main() {
+  const config = await loadConfig();
+  const executablePath = await findBrowser();
+  const context = await chromium.launchPersistentContext(PROFILE_PATH, {
+    executablePath,
+    headless: false,
+    viewport: null,
+    args: ['--start-maximized', '--disable-blink-features=AutomationControlled'],
+  });
+  const page = context.pages()[0] ?? await context.newPage();
+  await page.goto(config.url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+
+  const rl = createInterface({ input, output });
+  console.log('\nLog in if needed and navigate to the intended show\'s seat-selection page.');
+  await rl.question('When the seat map is visible, press Enter to start monitoring... ');
+  rl.close();
+
+  const monitoredUrl = page.url();
+  const deadline = Date.now() + config.runForHours * 60 * 60 * 1000;
+  let attempts = 0;
+  log(`Watching Row ${config.row}, seats ${config.minimumSeat}-${config.maximumSeat}, at ${monitoredUrl}`);
+
+  while (Date.now() < deadline) {
+    attempts += 1;
+    try {
+      if (attempts > 1) {
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 45_000 });
+      }
+      await page.waitForTimeout(2500);
+      await prepareSeatMap(page, config);
+      const seats = await discoverSeats(page, config);
+      const chosen = chooseConsecutive(seats, config.seatCount);
+
+      if (chosen) {
+        log(`Found seats ${config.row}${chosen.map((seat) => seat.number).join(`, ${config.row}`)}. Selecting them now.`);
+        for (const seat of chosen) {
+          await page.locator(`[data-bms-watcher-id="${seat.id}"]`).click({ timeout: 5000 });
+        }
+        await page.waitForTimeout(800);
+        const advanced = await advanceToCheckout(page);
+        log(advanced ? 'Reached checkout/payment. Complete the booking in the browser.' : 'Seats selected. Continue in the browser.');
+        chime();
+        await saveDiagnostics(page, 'success');
+        return;
+      }
+
+      const targetDescription = config.seatCount === 1 ? 'matching seat' : 'matching consecutive pair';
+      log(`Check ${attempts}: no ${targetDescription} (${seats.length} candidate seat(s) visible).`);
+      if (attempts === 1 && seats.length === 0) await saveDiagnostics(page, 'no-seats-detected');
+    } catch (error) {
+      log(`Check ${attempts} failed: ${error.message}`);
+      await saveDiagnostics(page, 'check-error');
+    }
+
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(config.checkIntervalSeconds * 1000, remaining));
+  }
+
+  log(`Stopped after ${config.runForHours} hours without finding a matching pair.`);
+  await context.close();
+}
+
+main().catch((error) => {
+  console.error(`\nFatal error: ${error.message}`);
+  process.exitCode = 1;
+});

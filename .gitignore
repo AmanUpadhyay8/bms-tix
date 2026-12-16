@@ -1,0 +1,5 @@
+node_modules/
+.bms-profile/
+diagnostics/
+config.json
+

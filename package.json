@@ -1,0 +1,13 @@
+{
+  "name": "bms-seat-watcher",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node watcher.mjs",
+    "check": "node --check watcher.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "^1.54.2"
+  }
+}
