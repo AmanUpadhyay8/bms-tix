@@ -1,0 +1,10 @@
+{
+  "url": "https://in.bookmyshow.com/movies/hyd/seat-layout/ET00526401/ALUC/7710/20261217",
+  "row": "J",
+  "minimumSeat": 5,
+  "maximumSeat": 26,
+  "seatCount": 2,
+  "checkIntervalSeconds": 60,
+  "runForHours": 5
+}
+
